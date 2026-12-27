@@ -107,6 +107,9 @@ func NewIngestor(qdbRepo TickSink) *Ingestor {
 type Result struct {
 	Inserted int
 	Skipped  int
+	// LatestSession is the newest trading date among the inserted rows,
+	// zero when nothing was inserted.
+	LatestSession time.Time
 }
 
 // maxConsecutiveReadErrors bounds how many malformed rows in a row we will
@@ -212,6 +215,9 @@ func (i *Ingestor) ingest(ctx context.Context, reader io.Reader, onTick func(rep
 			return flush(fmt.Errorf("insert at row %d: %v", row, err))
 		}
 		res.Inserted++
+		if tick.TradingDate.After(res.LatestSession) {
+			res.LatestSession = tick.TradingDate
+		}
 		if onTick != nil {
 			onTick(tick)
 		}

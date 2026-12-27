@@ -38,6 +38,18 @@ func (s *Server) HandleUpload(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.ingestor.Ingest(r.Context(), file)
 
+	// Everything below reads the uploaded rows back or drops caches so the
+	// next reader does, so hold off until QuestDB can actually see them.
+	var session time.Time
+	if res.Inserted > 0 && s.qdbRepo != nil {
+		var werr error
+		session, werr = awaitSession(r.Context(), s.qdbRepo.GetLastIngestionTime,
+			res.LatestSession, sessionVisibleTimeout, sessionPollInterval)
+		if werr != nil {
+			LoggerFromCtx(r.Context()).Warn("uploaded session not visible yet; follow-up work may use older data", "error", werr)
+		}
+	}
+
 	// All cached DB reads are namespaced under "gse:data:*". A single SCAN+DEL
 	// pass nukes them so the next request hydrates from fresh equities data.
 	// Rate limiters / sessions / API key activity (under different prefixes)
@@ -83,9 +95,9 @@ func (s *Server) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	// goBackground joins shutdown via the server's bgCtx + WaitGroup so
 	// a SIGTERM mid-LLM-call doesn't leak a goroutine after the process
 	// starts tearing down.
-	if s.briefingSvc != nil && res.Inserted > 0 {
+	if s.briefingSvc != nil && !session.IsZero() {
 		s.goBackground(func(ctx context.Context) {
-			s.regenerateBriefing(ctx)
+			s.regenerateBriefing(ctx, session)
 		})
 	}
 
@@ -121,21 +133,54 @@ func (s *Server) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// regenerateBriefing fetches the current symbol list and regenerates
-// today's daily briefing with the freshly uploaded data. Accepts a
+// ILP writes are acknowledged before they are committed: QuestDB commits
+// them up to line.tcp.commit.interval.default (2s) later, then applies the
+// WAL. The timeout leaves room for both.
+const (
+	sessionVisibleTimeout = 6 * time.Second
+	sessionPollInterval   = 200 * time.Millisecond
+)
+
+// awaitSession polls until the newest session `latest` reports is at least
+// `want`, and returns it. That may be later than want, when the upload was a
+// backfill of older dates. On timeout it returns want with an error: the rows
+// were accepted, so want is still the best answer.
+func awaitSession(ctx context.Context, latest func(context.Context) (time.Time, error), want time.Time, timeout, interval time.Duration) (time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		got, err := latest(ctx)
+		if err == nil && !got.Before(want) {
+			return got, nil
+		}
+		select {
+		case <-ctx.Done():
+			if err == nil {
+				err = ctx.Err()
+			}
+			return want, fmt.Errorf("waiting for session %s: %w", want.Format("2006-01-02"), err)
+		case <-time.After(interval):
+		}
+	}
+}
+
+// regenerateBriefing fetches the current symbol list and regenerates the
+// daily briefing with the freshly uploaded data. `session` is the newest
+// session held, and dates the briefing: an upload often lands days after the
+// session it covers, so the upload date would mislabel it. Accepts a
 // parent context (from goBackground → bgCtx) so graceful shutdown
 // can cancel an in-flight LLM call instead of letting it outlive the
 // process. The 3-minute timeout is a per-invocation cap on top of the
 // parent's shutdown signal.
-func (s *Server) regenerateBriefing(parent context.Context) {
+func (s *Server) regenerateBriefing(parent context.Context, session time.Time) {
 	logger := slog.With("component", "post-upload-briefing")
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
 
-	tradingDate := time.Now().UTC().Format("2006-01-02")
+	tradingDate := session.UTC().Format("2006-01-02")
 
-	// Skip if today's briefing already exists — avoids redundant LLM
-	// calls when multiple uploads happen in the same session.
+	// Skip if this session's briefing already exists — avoids redundant
+	// LLM calls when the same session is uploaded more than once.
 	if existing, err := s.pgRepo.GetLatestBriefing(ctx); err == nil && existing != nil && existing.TradingDate == tradingDate {
 		logger.Info("Daily briefing already exists, skipping regeneration", "date", tradingDate)
 		return
@@ -190,6 +235,16 @@ func (s *Server) regenerateBriefing(parent context.Context) {
 		logger.Warn("Failed to save market summary after upload", "error", err)
 	} else {
 		logger.Info("Daily briefing regenerated after upload", "date", tradingDate, "symbols", len(insights))
+	}
+
+	// HandleUpload cleared the cache before this ran, and generating takes
+	// about a minute, so any visitor in between has re-cached the previous
+	// briefing for the full dataCacheTTL. Drop it again now the new one is
+	// saved. The post-scrape path does the same.
+	if s.redisRepo != nil {
+		if err := s.redisRepo.Delete(ctx, "gse:data:briefing"); err != nil {
+			logger.Warn("Briefing cache clear failed; the old one may show until it expires", "error", err)
+		}
 	}
 }
 

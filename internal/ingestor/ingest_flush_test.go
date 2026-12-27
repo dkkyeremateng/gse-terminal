@@ -145,3 +145,16 @@ func TestIngest_ReportsBothCauses(t *testing.T) {
 		t.Errorf("error = %v, want both the insert and flush causes", err)
 	}
 }
+
+// The upload handler dates the briefing from this, and GSE exports list the
+// newest session first.
+func TestIngest_ReportsLatestSession(t *testing.T) {
+	csv := "Daily Date,Share Code\n24/12/2026,MTNGH\n16/12/2026,MTNGH\nnot-a-date,MTNGH\n"
+	res, err := NewIngestor(&fakeSink{}).Ingest(context.Background(), strings.NewReader(csv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.LatestSession.Format("2006-01-02"); got != "2026-12-24" || res.Inserted != 2 {
+		t.Errorf("LatestSession = %s with %d inserted, want 2026-12-24 with 2", got, res.Inserted)
+	}
+}
