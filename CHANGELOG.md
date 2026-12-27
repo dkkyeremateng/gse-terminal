@@ -16,6 +16,9 @@ All notable changes to GSE Terminal are documented here.
 - Admins get a push notification when market data falls two or more trading days behind, repeated daily until it catches up. It says why the last scrape failed and opens the admin panel.
 
 ### Fixed
+- After a CSV upload, "Today's Briefing" could keep showing the previous briefing for up to six hours. The cached copy is now cleared once the new briefing is saved.
+- A briefing generated from an uploaded CSV is dated by the newest session held, not by the day of the upload.
+- A CSV upload waits for QuestDB to commit the new session before clearing caches and running the briefing, price alerts and digest, so none of them read the previous session.
 - A scrape stopped by the exchange site's Cloudflare bot challenge is now reported as blocked, not as a timeout waiting for the trading table.
 - The Web Push contact was sent as `mailto:mailto:…`, and as `mailto:mailto:` with no address when `SMTP_FROM` was unset. It is now the bare `SMTP_FROM` address, or `APP_BASE_URL` when mail is not configured.
 - The app container runs an init process, so Chromium helpers left behind by each scrape no longer accumulate as zombies.
