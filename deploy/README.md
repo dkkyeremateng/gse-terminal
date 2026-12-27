@@ -209,6 +209,15 @@ it alone unless the release changed how insights are generated.
 - **The daily scrape** runs at 16:30 UTC and drives a headless Chromium
   inside the app container. It needs the 2 GB limit; if the container is
   OOM-killed each afternoon, that's the cause.
+- **Stale data**: when the newest session is two or more trading days old,
+  every admin with browser notifications enabled gets a push, repeated daily
+  until it catches up. This needs the VAPID keys set.
+- **Blocked scrapes**: `"blocked":true` on a `GSE download failed` log line
+  means gse.com.gh served its Cloudflare bot challenge. Retrying or
+  redeploying won't help. Open the trading page in a normal browser, filter
+  to the missing dates, export the CSV and upload it from the admin panel;
+  re-uploading a date replaces its rows. The lasting fix is for the exchange
+  to allowlist the server's address or provide a feed.
 - **Health**: `/healthz` is liveness, `/readyz` checks Postgres, Redis, and
   QuestDB. Both are unauthenticated and safe to expose.
 - **Data lives in Docker volumes** (`gse-terminal_postgres_data`,

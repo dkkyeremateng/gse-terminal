@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/teckdroids/ges-data-engine/internal/ingestor"
@@ -62,6 +64,15 @@ const (
 	// is generous so a slow site doesn't kill an otherwise-fine run.
 	defaultScrapeTimeout = 6 * time.Minute
 )
+
+// exitBlocked is gse_download.py's EXIT_BLOCKED: the site served a
+// bot-protection challenge instead of the trading page.
+const exitBlocked = 3
+
+// errSiteBlocked marks a scrape the site refused. Kept distinct from other
+// download failures because nothing on our side fixes it: the operator has
+// to upload the CSV by hand or get the server allowlisted.
+var errSiteBlocked = errors.New("blocked by the site's bot protection")
 
 // ScraperConfig locates the gse_download.py helper. Zero values fall back to
 // the defaults above, so callers with nothing to override can pass the zero
@@ -227,6 +238,42 @@ type PostScrapeHook interface {
 	DispatchWatchListDigest(ctx context.Context, snapshot []LiveQuote)
 }
 
+// StaleReport describes how far the held data has fallen behind the market.
+type StaleReport struct {
+	LatestHeld        time.Time
+	Expected          time.Time
+	TradingDaysBehind int
+	// LastFailure is why the most recent scrape ingested nothing, or empty
+	// when it succeeded or none has run since startup.
+	LastFailure string
+}
+
+// StaleNotifier tells an operator the data has stopped advancing. It is
+// called on every failing freshness check -- hourly -- so implementations
+// own the rate limiting. Nil is safe to pass.
+type StaleNotifier interface {
+	NotifyStale(ctx context.Context, report StaleReport)
+}
+
+// scrapeStatus carries the last scrape's failure from the scheduler
+// goroutine to the freshness watchdog, so a stale alert can say why.
+type scrapeStatus struct {
+	mu          sync.Mutex
+	lastFailure string
+}
+
+func (s *scrapeStatus) set(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastFailure = reason
+}
+
+func (s *scrapeStatus) get() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastFailure
+}
+
 // StartDaemon initializes a background worker that pulls the official GSE
 // "Daily Shares & ETFs" table via scripts/gse_download.py once a day at
 // scrapeHourUTC. `cache` and `auditLog` may both be nil for tests / minimal
@@ -265,8 +312,9 @@ const (
 	staleTradingDays       = 2
 )
 
-func StartDaemon(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInvalidator, auditLog AuditSink, cfg ScraperConfig, broadcast chan []byte, anomaly PostScrapeHook) {
+func StartDaemon(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInvalidator, auditLog AuditSink, cfg ScraperConfig, broadcast chan []byte, anomaly PostScrapeHook, stale StaleNotifier) {
 	cfg = cfg.withDefaults()
+	status := &scrapeStatus{}
 	go func() {
 		// Wait a few seconds for the system to boot
 		time.Sleep(2 * time.Second)
@@ -284,7 +332,7 @@ func StartDaemon(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheIn
 
 		checkClosureCalendar(time.Now().UTC(), logger)
 
-		go watchDataFreshness(ctx, qdb, auditLog)
+		go watchDataFreshness(ctx, qdb, auditLog, stale, status)
 
 		// Seed scrape on boot, but only when the newest trading day we
 		// hold is already behind the market. Skipping the no-op case
@@ -293,7 +341,7 @@ func StartDaemon(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheIn
 		// restart / redeploy.
 		if target := getLastTradingDate(time.Now().UTC()); needsScrape(ctx, qdb, target, logger) {
 			logger.Info("Performing initial seed scrape on startup...", "tradingDate", target.Format("2006-01-02"))
-			scrapeGSE(ctx, qdb, cache, auditLog, cfg, broadcast, anomaly)
+			scrapeGSE(ctx, qdb, cache, auditLog, cfg, broadcast, anomaly, status)
 		} else {
 			logger.Info("Skipping seed scrape — QuestDB already has the latest trading day")
 		}
@@ -344,7 +392,7 @@ func StartDaemon(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheIn
 				logger.Info("Shutting down tick engine")
 				return
 			case <-timer.C:
-				scrapeWithRetry(ctx, qdb, cache, auditLog, cfg, broadcast, anomaly)
+				scrapeWithRetry(ctx, qdb, cache, auditLog, cfg, broadcast, anomaly, status)
 			}
 		}
 	}()
@@ -354,17 +402,24 @@ func StartDaemon(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheIn
 // -- download failure, unreadable file, ingest error, empty export -- yields
 // false so the caller can decide whether to retry. Previously all of these
 // were indistinguishable from success to the scheduler.
-func scrapeGSE(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInvalidator, auditLog AuditSink, cfg ScraperConfig, broadcast chan []byte, anomaly PostScrapeHook) bool {
+func scrapeGSE(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInvalidator, auditLog AuditSink, cfg ScraperConfig, broadcast chan []byte, anomaly PostScrapeHook, status *scrapeStatus) bool {
 	logger := slog.With("component", "collector")
 	tradingDate := getLastTradingDate(time.Now().UTC())
 
 	csvPath, err := downloadDailyShares(ctx, cfg, tradingDate)
 	if err != nil {
-		logger.Error("GSE download failed", "tradingDate", tradingDate.Format("2006-01-02"), "error", err)
+		blocked := errors.Is(err, errSiteBlocked)
+		if blocked {
+			status.set(errSiteBlocked.Error())
+		} else {
+			status.set("the download failed")
+		}
+		logger.Error("GSE download failed", "tradingDate", tradingDate.Format("2006-01-02"), "blocked", blocked, "error", err)
 		if auditLog != nil {
 			auditLog.Log(ctx, "data.scrape.failure", "ingestion", sourceName, map[string]interface{}{
-				"error": err.Error(),
-				"stage": "download",
+				"error":   err.Error(),
+				"stage":   "download",
+				"blocked": blocked,
 			})
 		}
 		return false
@@ -373,6 +428,7 @@ func scrapeGSE(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInva
 
 	file, err := os.Open(csvPath)
 	if err != nil {
+		status.set("the downloaded file could not be read")
 		logger.Error("Cannot read downloaded GSE export", "path", csvPath, "error", err)
 		return false
 	}
@@ -385,6 +441,7 @@ func scrapeGSE(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInva
 	// re-run of the same day replaces rows instead of duplicating them.
 	res, ticks, err := ingestor.NewIngestor(qdb).IngestTicks(ctx, file)
 	if err != nil {
+		status.set("the export could not be ingested")
 		logger.Error("Ingest of GSE export failed", "inserted", res.Inserted, "error", err)
 		if auditLog != nil {
 			auditLog.Log(ctx, "data.scrape.failure", "ingestion", sourceName, map[string]interface{}{
@@ -399,6 +456,7 @@ func scrapeGSE(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInva
 		// The site returns an empty grid for a date it has no data for —
 		// an unlisted holiday, or a session whose file hasn't been
 		// published yet. Nothing to broadcast or invalidate.
+		status.set("the export contained no rows")
 		logger.Warn("GSE export contained no rows", "tradingDate", tradingDate.Format("2006-01-02"), "skipped", res.Skipped)
 		return false
 	}
@@ -406,6 +464,7 @@ func scrapeGSE(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInva
 		logger.Warn("Skipped malformed rows in GSE export", "count", res.Skipped)
 	}
 
+	status.set("")
 	liveData := quotesFromTicks(ticks)
 	logger.Info("Ingested GSE daily export", "records", res.Inserted,
 		"tradingDate", tradingDate.Format("2006-01-02"))
@@ -477,12 +536,12 @@ func scrapeGSE(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInva
 // logs a WARN, and waits a full day while that session is never ingested.
 // Retrying makes the scheduled time a lower bound instead, and absorbs a
 // transient download failure along the way.
-func scrapeWithRetry(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInvalidator, auditLog AuditSink, cfg ScraperConfig, broadcast chan []byte, anomaly PostScrapeHook) {
+func scrapeWithRetry(ctx context.Context, qdb *repository.QuestDBRepo, cache CacheInvalidator, auditLog AuditSink, cfg ScraperConfig, broadcast chan []byte, anomaly PostScrapeHook, status *scrapeStatus) {
 	logger := slog.With("component", "collector")
 	deadline := time.Now().UTC().Add(scrapeRetryCutoff)
 
 	for attempt := 1; ; attempt++ {
-		if scrapeGSE(ctx, qdb, cache, auditLog, cfg, broadcast, anomaly) {
+		if scrapeGSE(ctx, qdb, cache, auditLog, cfg, broadcast, anomaly, status) {
 			if attempt > 1 {
 				logger.Info("Scrape succeeded on retry", "attempt", attempt)
 			}
@@ -516,7 +575,7 @@ func scrapeWithRetry(ctx context.Context, qdb *repository.QuestDBRepo, cache Cac
 // against the newest the market should have produced, and escalates when it
 // falls behind. Without it a broken scrape is invisible: the app stays
 // healthy, the site serves, and the data simply stops advancing.
-func watchDataFreshness(ctx context.Context, qdb *repository.QuestDBRepo, auditLog AuditSink) {
+func watchDataFreshness(ctx context.Context, qdb *repository.QuestDBRepo, auditLog AuditSink, stale StaleNotifier, status *scrapeStatus) {
 	logger := slog.With("component", "collector")
 	ticker := time.NewTicker(freshnessCheckInterval)
 	defer ticker.Stop()
@@ -526,29 +585,49 @@ func watchDataFreshness(ctx context.Context, qdb *repository.QuestDBRepo, auditL
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			checkClosureCalendar(time.Now().UTC(), logger)
+			now := time.Now().UTC()
+			checkClosureCalendar(now, logger)
 			latest, err := qdb.GetLastIngestionTime(ctx)
 			if err != nil {
 				logger.Warn("Freshness check could not read the latest trading date", "error", err)
 				continue
 			}
-			expected := getLastTradingDate(time.Now().UTC())
-			behind := tradingDaysBetween(latest, expected)
-			if behind < staleTradingDays {
-				continue
-			}
-			logger.Error("Market data is stale",
-				"latestHeld", latest.Format("2006-01-02"),
-				"expected", expected.Format("2006-01-02"),
-				"tradingDaysBehind", behind)
-			if auditLog != nil {
-				auditLog.Log(ctx, "data.freshness.stale", "ingestion", sourceName, map[string]interface{}{
-					"latest_held":         latest.Format("2006-01-02"),
-					"expected":            expected.Format("2006-01-02"),
-					"trading_days_behind": behind,
-				})
-			}
+			checkFreshness(ctx, now, latest, logger, auditLog, stale, status)
 		}
+	}
+}
+
+// checkFreshness compares the newest session held against the newest the
+// market should have produced, and escalates once it is staleTradingDays
+// behind. It notifies as well as logging because in December 2026 the
+// hourly log line was the only sign of an outage that ran for over a week.
+func checkFreshness(ctx context.Context, now, latest time.Time, logger *slog.Logger, auditLog AuditSink, stale StaleNotifier, status *scrapeStatus) {
+	expected := getLastTradingDate(now)
+	behind := tradingDaysBetween(latest, expected)
+	if behind < staleTradingDays {
+		return
+	}
+	lastFailure := status.get()
+	logger.Error("Market data is stale",
+		"latestHeld", latest.Format("2006-01-02"),
+		"expected", expected.Format("2006-01-02"),
+		"tradingDaysBehind", behind,
+		"lastFailure", lastFailure)
+	if auditLog != nil {
+		auditLog.Log(ctx, "data.freshness.stale", "ingestion", sourceName, map[string]interface{}{
+			"latest_held":         latest.Format("2006-01-02"),
+			"expected":            expected.Format("2006-01-02"),
+			"trading_days_behind": behind,
+			"last_failure":        lastFailure,
+		})
+	}
+	if stale != nil {
+		stale.NotifyStale(ctx, StaleReport{
+			LatestHeld:        latest,
+			Expected:          expected,
+			TradingDaysBehind: behind,
+			LastFailure:       lastFailure,
+		})
 	}
 }
 
@@ -603,6 +682,10 @@ func downloadDailyShares(ctx context.Context, cfg ScraperConfig, day time.Time) 
 		os.Remove(path)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", fmt.Errorf("gse_download.py timed out after %s: %w", cfg.Timeout, ctxErr)
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == exitBlocked {
+			return "", fmt.Errorf("gse_download.py: %w: %s", errSiteBlocked, lastLines(stderr.String(), 1))
 		}
 		return "", fmt.Errorf("gse_download.py: %w: %s", err, lastLines(stderr.String(), 5))
 	}

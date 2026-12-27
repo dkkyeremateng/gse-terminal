@@ -70,6 +70,10 @@ services:
     build: .
     image: gse-terminal:latest
     container_name: gse_app
+    # Reap orphans. Each scrape leaves a handful of Chromium helpers behind
+    # when the browser stops; they are re-parented to PID 1, and the Go
+    # server never waits on them, so without an init they pile up as zombies.
+    init: true
     env_file: .env
     environment:
       # .env holds host-side (localhost) endpoints for `go run`; inside the

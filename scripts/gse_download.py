@@ -27,6 +27,10 @@ Dates are accepted as DD/MM/YYYY or YYYY-MM-DD. A single date means exactly
 that trading day; two dates mean the inclusive range.
 
 Requires: `chrome-agent` on PATH (see the chrome-agent skill), Python >= 3.8.
+
+Exit status: 0 on success, 3 when the site served a bot-protection challenge
+instead of the page (nothing to retry or fix on our side), 1 on any other
+failure.
 """
 
 from __future__ import annotations
@@ -59,6 +63,15 @@ EXPORT_HEADERS = [
     "Total Shares Traded",
     "Total Value Traded (GH¢)",
 ]
+
+
+# Exit status for "the site refused us". internal/collector/ticker.go matches
+# on this value, so change both together. (2 is taken: argparse uses it.)
+EXIT_BLOCKED = 3
+
+
+class SiteBlocked(RuntimeError):
+    """The site answered with a bot-protection challenge, not the page."""
 
 
 # chrome-agent helpers ------------------------------------------------------
@@ -252,6 +265,36 @@ def _records_display(instance: str):
         return None
 
 
+def page_load_error(instance: str) -> RuntimeError:
+    """Explain why the trading table never appeared.
+
+    A Cloudflare challenge used to surface as the same "timed out" as a slow
+    site or a changed table id, which sent whoever read the log looking in
+    the wrong place. The markers are ones only the challenge page carries:
+    Cloudflare also injects /cdn-cgi/challenge-platform/ scripts into pages
+    it serves normally, so their presence proves nothing.
+    """
+    out = run_js(
+        instance,
+        "JSON.stringify({title: document.title, "
+        "challenge: typeof window._cf_chl_opt !== 'undefined' "
+        "|| document.title === 'Just a moment...'})",
+    )
+    try:
+        page = json.loads(out)
+    except (TypeError, json.JSONDecodeError):
+        page = {}
+    title = page.get("title", "")
+    if page.get("challenge"):
+        return SiteBlocked(
+            f"{SITE_URL} served a Cloudflare bot challenge "
+            f"(page title {title!r}) instead of the trading table."
+        )
+    return RuntimeError(
+        f"Timed out waiting for the trading table (page title {title!r})."
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Download GSE Daily Shares & ETFs data for a date/range."
@@ -330,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=30,
         )
         if not ok:
-            raise RuntimeError("Timed out waiting for the trading table.")
+            raise page_load_error(instance)
 
         # Fetch the rows for the requested date(s) --------------------------
         print(
@@ -358,4 +401,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SiteBlocked as exc:
+        print(f"[blocked] {exc}", file=sys.stderr)
+        sys.exit(EXIT_BLOCKED)
