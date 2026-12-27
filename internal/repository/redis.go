@@ -309,6 +309,26 @@ func (r *RedisRepo) MarkDigestSent(ctx context.Context, userID int, day string) 
 	return r.client.SetNX(ctx, key, "1", 30*time.Hour).Result()
 }
 
+// staleAlertInterval is how often an ongoing data outage is re-announced.
+const staleAlertInterval = 24 * time.Hour
+
+func staleAlertKey(latestHeld string) string { return "ops:stale-alert:" + latestHeld }
+
+// ClaimStaleAlert reports whether the caller should announce that data is
+// stuck at `latestHeld` (YYYY-MM-DD). True at most once per 24 hours for a
+// given date; keyed on the date so a fresh outage after a recovery is
+// announced straight away. Held in Redis so restarts and a second replica
+// don't repeat it.
+func (r *RedisRepo) ClaimStaleAlert(ctx context.Context, latestHeld string) (bool, error) {
+	return r.client.SetNX(ctx, staleAlertKey(latestHeld), "1", staleAlertInterval).Result()
+}
+
+// ReleaseStaleAlert undoes a claim whose alert reached nobody, so the next
+// check tries again instead of staying quiet for a day.
+func (r *RedisRepo) ReleaseStaleAlert(ctx context.Context, latestHeld string) error {
+	return r.Delete(ctx, staleAlertKey(latestHeld))
+}
+
 // Delete removes one or more keys outright. Wraps redis DEL for callers
 // that know the exact key(s) they want gone — cheaper than the SCAN+DEL
 // walk in InvalidatePattern when there's no wildcard to expand.

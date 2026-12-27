@@ -192,7 +192,7 @@ func main() {
 			pushSvc = push.New(
 				cfg.VAPIDPublicKey,
 				cfg.VAPIDPrivateKey,
-				"mailto:"+cfg.SMTPFrom,
+				push.ContactFor(cfg.SMTPFrom, cfg.ResolvedAppBaseURL()),
 				&push.RepoAdapter{Repo: pgRepo},
 				slog.Default().With("component", "webpush"),
 			)
@@ -235,6 +235,12 @@ func main() {
 			alertEvaluator: alertEvaluator,
 			pushSvc:        pushSvc,
 		}
+		// Left as a nil interface when push is off, so the collector skips
+		// it; staleness is still logged and audited.
+		var stale collector.StaleNotifier
+		if pushSvc != nil {
+			stale = &staleDataNotifier{admins: pgRepo, pusher: pushSvc, claims: redisRepo}
+		}
 		// GSE_PYTHON_BIN / GSE_DOWNLOAD_SCRIPT let a deployment point at a
 		// virtualenv interpreter or an absolute script path; empty values
 		// fall back to python3 + scripts/gse_download.py relative to the
@@ -242,7 +248,7 @@ func main() {
 		collector.StartDaemon(ctx, qdbRepo, redisRepo, srv.AuditLog(), collector.ScraperConfig{
 			PythonBin:  os.Getenv("GSE_PYTHON_BIN"),
 			ScriptPath: os.Getenv("GSE_DOWNLOAD_SCRIPT"),
-		}, srv.Hub.Broadcast, postScrape)
+		}, srv.Hub.Broadcast, postScrape, stale)
 	}
 
 	// 5. Setup Router

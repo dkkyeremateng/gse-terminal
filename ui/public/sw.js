@@ -93,8 +93,9 @@ self.addEventListener('push', (event) => {
     // Tag dedupes notifications: alerts collapse per-event, watchlist
     // digests collapse per-day so a re-fired digest replaces yesterday's.
     const today = new Date().toISOString().split('T')[0];
-    const tag = data.type === 'watchlist'
-        ? `watchlist-${today}`
+    // Operational alerts ('ops') repeat daily until fixed, one per day.
+    const tag = data.type === 'watchlist' || data.type === 'ops'
+        ? `${data.type}-${today}`
         : `alert-${data.eventId || Date.now()}`;
     const options = {
         body: data.body || '',
@@ -108,12 +109,15 @@ self.addEventListener('push', (event) => {
 
 // Clicking a push notification opens (or focuses) the terminal — at the
 // triggering symbol for alerts, or at the watchlist anchor for digests.
+// Operational alerts open the admin panel, where the CSV upload lives.
 self.addEventListener('notificationclick', (event) => {
     event.notification.close();
     const d = event.notification.data || {};
     let url = '/terminal';
     if (d.type === 'watchlist') {
         url = '/terminal#watchlist';
+    } else if (d.type === 'ops') {
+        url = '/admin';
     } else if (d.symbol) {
         url = `/terminal?symbol=${encodeURIComponent(d.symbol)}`;
     }

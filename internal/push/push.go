@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/mail"
 	"sort"
 	"strings"
 	"time"
@@ -33,6 +34,18 @@ import (
 // generous for a single round of webpush HTTP calls; legitimate
 // providers respond in well under a second.
 const perUserPushTimeout = 10 * time.Second
+
+// How long the push provider holds a notification for an offline device.
+// Price alerts and digests go stale within the hour; an operational alert
+// is still true tomorrow, and a phone that was off overnight must get it.
+const (
+	defaultPushTTL = 1 * time.Hour
+	opsPushTTL     = 24 * time.Hour
+)
+
+// payloadTypeOps marks a notification about the service itself. The service
+// worker (ui/public/sw.js) opens the admin panel for it.
+const payloadTypeOps = "ops"
 
 // Subscription mirrors repository.PushSubscription. Redeclared here so
 // the push package doesn't import internal/repository (keeps the
@@ -77,7 +90,7 @@ type SymbolSnap struct {
 // per-symbol alert and the daily watchlist digest; the SW routes
 // notification clicks based on it.
 type Payload struct {
-	Type      string  `json:"type"` // "alert" or "watchlist"
+	Type      string  `json:"type"` // "alert", "watchlist" or "ops"
 	Symbol    string  `json:"symbol,omitempty"`
 	Metric    string  `json:"metric,omitempty"`
 	Op        string  `json:"op,omitempty"`
@@ -105,16 +118,31 @@ type DigestDedupe interface {
 type Service struct {
 	vapidPublic  string
 	vapidPrivate string
-	subscriber   string // mailto: contact for the push service
+	subscriber   string // VAPID contact: bare email or https URL
 	store        SubscriptionStore
 	dedupe       DigestDedupe
 	validator    *EndpointValidator
 	log          *slog.Logger
 }
 
-// New creates a push service. subscriber should be a mailto: URL
-// (e.g. "mailto:admin@yourdomain.com") per the VAPID spec. If the
-// store is nil, SendToUser is a no-op.
+// ContactFor picks the VAPID contact: the address push providers use to
+// reach whoever runs this server. It prefers the bare address out of
+// SMTP_FROM (which may be "Name <addr>") and falls back to the site's own
+// https URL when mail is not configured. No "mailto:" prefix -- webpush-go
+// adds it, and doing so here as well sent "mailto:mailto:...".
+func ContactFor(smtpFrom, baseURL string) string {
+	if addr, err := mail.ParseAddress(smtpFrom); err == nil {
+		return addr.Address
+	}
+	if strings.HasPrefix(baseURL, "https://") {
+		return baseURL
+	}
+	return ""
+}
+
+// New creates a push service. subscriber is the VAPID contact, a bare email
+// address or an https URL; see ContactFor. If the store is nil, SendToUser
+// is a no-op.
 func New(vapidPublic, vapidPrivate, subscriber string, store SubscriptionStore, log *slog.Logger) *Service {
 	return &Service{
 		vapidPublic:  vapidPublic,
@@ -153,6 +181,18 @@ func (s *Service) SetDigestDedupe(d DigestDedupe) { s.dedupe = d }
 func (s *Service) SendAlertPush(ctx context.Context, userID int, symbol, metric, op string, threshold, observed float64, eventID int) {
 	payload := FormatAlertPayload(symbol, metric, op, threshold, observed, eventID)
 	s.sendToUser(ctx, userID, payload)
+}
+
+// SendOpsPush notifies one user about the health of the service itself and
+// reports how many of their devices the push provider accepted it for, so
+// the caller can tell "sent" from "nobody was reachable".
+func (s *Service) SendOpsPush(ctx context.Context, userID int, title, body string) int {
+	if s == nil {
+		return 0
+	}
+	userCtx, cancel := context.WithTimeout(ctx, perUserPushTimeout)
+	defer cancel()
+	return s.sendToUser(userCtx, userID, Payload{Type: payloadTypeOps, Title: title, Body: body})
 }
 
 // SendDigestToUser is a single-user variant of SendWatchListDigest used by
@@ -368,24 +408,32 @@ func formatPrice(p float64) string {
 	return fmt.Sprintf("%.2f", p)
 }
 
-func (s *Service) sendToUser(ctx context.Context, userID int, payload Payload) {
+// sendToUser delivers payload to each of the user's subscriptions and
+// returns how many the push provider accepted.
+func (s *Service) sendToUser(ctx context.Context, userID int, payload Payload) int {
 	if s == nil || s.store == nil {
-		return
+		return 0
 	}
 	subs, err := s.store.ListPushSubscriptions(ctx, userID)
 	if err != nil {
 		s.log.Warn("push: list subscriptions failed", "user_id", userID, "error", err)
-		return
+		return 0
 	}
 	if len(subs) == 0 {
-		return
+		return 0
 	}
 
 	data, err := json.Marshal(payload)
 	if err != nil {
 		s.log.Warn("push: marshal payload failed", "error", err)
-		return
+		return 0
 	}
+
+	ttl := defaultPushTTL
+	if payload.Type == payloadTypeOps {
+		ttl = opsPushTTL
+	}
+	delivered := 0
 
 	for _, sub := range subs {
 		// Re-check on the way out. Subscribe-time validation is the
@@ -417,7 +465,7 @@ func (s *Service) sendToUser(ctx context.Context, userID int, payload Payload) {
 			Subscriber:      s.subscriber,
 			VAPIDPublicKey:  s.vapidPublic,
 			VAPIDPrivateKey: s.vapidPrivate,
-			TTL:             60 * 60, // 1 hour
+			TTL:             int(ttl.Seconds()),
 		})
 		if err != nil {
 			s.log.Warn("push: send failed", "endpoint", truncate(sub.Endpoint, 60), "error", err)
@@ -430,8 +478,11 @@ func (s *Service) sendToUser(ctx context.Context, userID int, payload Payload) {
 			_ = s.store.DeletePushSubscriptionByEndpoint(ctx, sub.Endpoint)
 		} else if resp.StatusCode >= 400 {
 			s.log.Warn("push: provider rejected", "status", resp.StatusCode, "endpoint", truncate(sub.Endpoint, 60))
+		} else {
+			delivered++
 		}
 	}
+	return delivered
 }
 
 func truncate(s string, n int) string {
